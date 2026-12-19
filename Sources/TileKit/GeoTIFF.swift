@@ -372,7 +372,16 @@ public struct RasterTileSource: TileImageSource {
         let sourcePixelsPerPoint = mapping.sourcePixelsPerCanvasPixel
         if file.overviews.isEmpty, sourcePixelsPerPoint > 1.05,
            RasterOverviewCache.qualifiesLargeImage(pixelWidth: pixelWidth, pixelHeight: pixelHeight) {
-            let overview = await RasterOverviewCache.shared.readyImage(fileURL: fileURL, tileSize: tileSize)
+            let overview = await RasterOverviewCache.shared.readyImage(fileURL: fileURL, tileSize: tileSize) {
+                let access = ScopedFileAccess(url: fileURL)
+                defer { withExtendedLifetime(access) {} }
+                guard let file = TIFFFileCache.shared.file(for: fileURL) else { return nil }
+                return Self.renderFullImage(
+                    fileURL: fileURL, pixelWidth: file.pixelWidth, pixelHeight: file.pixelHeight,
+                    maxPixelSize: RasterOverviewCache.maximumPixelSize
+                )
+            }
+            guard !Task.isCancelled else { return nil }
             if let overview {
                 let columnScale = Double(overview.width) / Double(max(1, pixelWidth))
                 let rowScale = Double(overview.height) / Double(max(1, pixelHeight))
@@ -387,9 +396,6 @@ public struct RasterTileSource: TileImageSource {
                    ) {
                     return image
                 }
-            } else {
-                // 还没做好：把生成任务排到后台，这一屏继续走原路（下次打开就是现成的了）。
-                Self.scheduleOverviewGeneration(fileURL: fileURL, tileSize: tileSize)
             }
         }
         // 选层级：挑「刚好够这一屏分辨率」的最小一级（内建概览在这里发挥作用）。
@@ -598,23 +604,6 @@ public struct RasterTileSource: TileImageSource {
         }
         guard drawn else { return nil }
         return makeImage(canvas: canvas, width: tileSize, height: tileSize)
-    }
-
-    /// 把「生成概览」排到后台（铺图时发现还没做好就走它）。
-    static func scheduleOverviewGeneration(fileURL: URL, tileSize: Int) {
-        Task {
-            await RasterOverviewCache.shared.scheduleGeneration(fileURL: fileURL, tileSize: tileSize) {
-                let access = ScopedFileAccess(url: fileURL)
-                defer { withExtendedLifetime(access) {} }
-                guard let file = TIFFFileCache.shared.file(for: fileURL) else { return nil }
-                return renderFullImage(
-                    fileURL: fileURL,
-                    pixelWidth: file.pixelWidth,
-                    pixelHeight: file.pixelHeight,
-                    maxPixelSize: RasterOverviewCache.maximumPixelSize
-                )
-            }
-        }
     }
 
     /// RGBA8 缓冲区 → CGImage。

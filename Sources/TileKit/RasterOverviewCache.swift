@@ -26,6 +26,13 @@ public actor RasterOverviewCache {
     private var memoryOrder: [String] = []
     /// 正在生成 / 已失败的键，避免同一份影像被反复排队。
     private var inFlight: [String: (id: UUID, task: Task<Void, Never>, url: URL)] = [:]
+    private struct DiskRead {
+        let id = UUID()
+        let url: URL
+        let task: Task<CGImage?, Never>
+        var render: (@Sendable () -> CGImage?)?
+    }
+    private var reads: [String: DiskRead] = [:]
     private let generationLimiter = AsyncLimiter(limit: 2)
     private var failed: [String: Date] = [:]
     /// 概览生成好之后通知界面重铺（由 App 层注入；TileKit 不认识 UI）。
@@ -40,38 +47,62 @@ public actor RasterOverviewCache {
             .appending(path: "overviews", directoryHint: .isDirectory)
     }
 
+    package init(directory: URL?) { self.directory = directory }
+
     // MARK: - 读
 
     /// 已经就绪的概览图（内存里有；没有就顺手读一次磁盘）。没有则 nil，**不阻塞**。
     ///
-    /// 没就绪时把生成任务排到后台，生成完通过 `onReady` 通知。
+    /// 只查缓存，不等待后台渲染。
     public func readyImage(for dataset: RasterDataset) async -> CGImage? {
         await readyImage(fileURL: dataset.fileURL, tileSize: dataset.tileSize)
     }
 
     /// 同上，直接给文件与瓦片边长（铺瓦片时手上只有这两个）。
     public func readyImage(fileURL: URL, tileSize: Int) async -> CGImage? {
+        await readyImage(fileURL: fileURL, tileSize: tileSize, generateIfMissing: nil)
+    }
+
+    /// 并发瓦片共享同一次磁盘读取。缺失时直接登记一次后台生成，避免再读一次磁盘。
+    func readyImage(fileURL: URL, tileSize: Int,
+                    generateIfMissing render: (@Sendable () -> CGImage?)?) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
         let key = Self.key(fileURL: fileURL, tileSize: tileSize)
-        if let cached = memory[key] {
-            touch(key)
-            return cached
+        if let cached = memoryImage(forKey: key) { return cached }
+        guard inFlight[key] == nil, !(failed[key].map { $0 > Date() } ?? false) else { return nil }
+
+        let read: DiskRead
+        if let pending = reads[key] {
+            read = pending
+            if pending.render == nil, let render { reads[key]?.render = render }
+        } else {
+            let task = Task.detached(priority: .utility) { self.loadFromDisk(key: key) }
+            read = DiskRead(url: fileURL, task: task, render: render)
+            reads[key] = read
         }
-        if let image = await Task.detached(priority: .utility, operation: { self.loadFromDisk(key: key) }).value {
+        let image = await read.task.value
+        // 首个回到 actor 的调用方负责提交，取消或已被替换的读取不能写回缓存。
+        guard let pending = reads[key], pending.id == read.id else { return memory[key] }
+        reads[key] = nil
+        guard !pending.task.isCancelled, key == Self.key(fileURL: fileURL, tileSize: tileSize) else { return nil }
+        if let image {
             store(image, key: key)
-            return image
+        } else if let render = pending.render {
+            startGeneration(key: key, fileURL: fileURL, tileSize: tileSize, render: render)
         }
-        return nil
+        return image
     }
 
     /// 这份影像值不值得做概览（够大、且 TIFF 没带内建概览）。
     public static func qualifies(_ dataset: RasterDataset) -> Bool {
         guard !dataset.hasOverviews, dataset.isGeoreferenced else { return false }
-        return dataset.pixelWidth * dataset.pixelHeight >= minimumPixelCount
+        return qualifiesLargeImage(pixelWidth: dataset.pixelWidth, pixelHeight: dataset.pixelHeight)
     }
 
     /// 只按尺寸判断（铺瓦片时手上没有整份 `RasterDataset`）。
     public static func qualifiesLargeImage(pixelWidth: Int, pixelHeight: Int) -> Bool {
-        pixelWidth * pixelHeight >= minimumPixelCount
+        guard pixelWidth > 0, pixelHeight > 0 else { return false }
+        return pixelWidth > (minimumPixelCount - 1) / pixelHeight
     }
 
     /// 排队生成概览（已经在做 / 已经有了 / 做过了就不重复排）。
@@ -88,34 +119,44 @@ public actor RasterOverviewCache {
         tileSize: Int,
         render: @escaping @Sendable () -> CGImage?
     ) async {
-        let key = Self.key(fileURL: fileURL, tileSize: tileSize)
-        guard memory[key] == nil, inFlight[key] == nil, !(failed[key].map { $0 > Date() } ?? false) else { return }
-        if await Task.detached(priority: .utility, operation: { self.loadFromDisk(key: key) }).value != nil { return }
-        guard inFlight[key] == nil, !Task.isCancelled else { return }
+        _ = await readyImage(fileURL: fileURL, tileSize: tileSize, generateIfMissing: render)
+    }
+
+    private func startGeneration(key: String, fileURL: URL, tileSize: Int,
+                                 render: @escaping @Sendable () -> CGImage?) {
         let id = UUID()
         let limiter = generationLimiter
         let task = Task.detached(priority: .utility) { [weak self] in
             guard await limiter.acquire(priority: .utility) else { return }
             let image = Task.isCancelled ? nil : TilePerformance.measure("Raster overview") { render() }
             await limiter.release()
-            await self?.finishGeneration(image: image, key: key, url: fileURL, id: id, cancelled: Task.isCancelled)
+            await self?.finishGeneration(image: image, key: key, url: fileURL, tileSize: tileSize, id: id, cancelled: Task.isCancelled)
         }
         inFlight[key] = (id, task, fileURL)
     }
 
     public func cancelGeneration(except keeping: Set<String> = []) {
+        for (key, read) in reads where !keeping.contains(read.url.canonicalFilePath) {
+            read.task.cancel()
+            reads[key] = nil
+        }
         for (key, entry) in inFlight where !keeping.contains(entry.url.canonicalFilePath) {
             entry.task.cancel()
             inFlight[key] = nil
         }
     }
 
-    public func trimMemory() { memory.removeAll(); memoryOrder.removeAll() }
+    public func trimMemory() {
+        for read in reads.values { read.task.cancel() }
+        reads.removeAll()
+        memory.removeAll()
+        memoryOrder.removeAll()
+    }
 
-    private func finishGeneration(image: CGImage?, key: String, url: URL, id: UUID, cancelled: Bool) async {
+    private func finishGeneration(image: CGImage?, key: String, url: URL, tileSize: Int, id: UUID, cancelled: Bool) async {
         guard inFlight[key]?.id == id else { return }
         inFlight[key] = nil
-        guard !cancelled, key == Self.key(fileURL: url, tileSize: Int(key.components(separatedBy: "|").last ?? "") ?? 512) else { return }
+        guard !cancelled, key == Self.key(fileURL: url, tileSize: tileSize) else { return }
         guard let image else {
             if failed.count >= 256 { failed.removeAll() }
             failed[key] = Date().addingTimeInterval(60)

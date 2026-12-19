@@ -43,6 +43,7 @@ extension TileCanvasNSView {
                 )
                 stackSignatures[layer.id] = layer.sourceKey
             }
+            stack.datum = layer.datum
             stack.opacity = layer.isVisible ? layer.opacity : 0
             stack.setVisible(layer.isVisible)
         }

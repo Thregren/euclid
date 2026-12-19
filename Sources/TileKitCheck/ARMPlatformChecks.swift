@@ -48,6 +48,29 @@ func runARMPlatformChecks() async {
     for value in 0..<1500 { ordered = ordered && queue.popFirst() == value }
     queue.removeAll { $0 % 2 == 0 }
     expect(ordered && queue.count == 250 && queue.popFirst() == 1501, "FIFO 压缩与过滤后顺序正确")
+    queue.removeAll { _ in true }
+    queue.append(9)
+    expect(queue.popFirst() == 9 && queue.isEmpty, "FIFO 清空后可立即复用")
+
+    let points = [GeoCoordinate(longitude: 120, latitude: 31),
+                  GeoCoordinate(longitude: 120.01, latitude: 31.01)]
+    let distance = MeasurementCalculator.evaluateUncached(kind: .distance, points: points)
+    let circle = MeasurementCalculator.evaluateUncached(kind: .circle, points: points)
+    let mismatches = LockedCounter()
+    DispatchQueue.concurrentPerform(iterations: 1_024) { iteration in
+        if iteration.isMultiple(of: 37) { MeasurementCalculator.resetResultCache() }
+        let isLine = iteration.isMultiple(of: 2)
+        let result = MeasurementCalculator.evaluate(kind: isLine ? .distance : .circle, points: points)
+        if result != (isLine ? distance : circle) { mismatches.increment() }
+    }
+    expect(mismatches.value == 0, "并发读取、写入、清空测量缓存时，测距与圆的结果保持一致")
+    MeasurementCalculator.resetResultCache()
+    let longPath = Array(repeating: points[0], count: 70_000)
+    for point in points {
+        _ = MeasurementCalculator.evaluate(kind: .distance, points: longPath + [point])
+    }
+    expect(MeasurementCalculator.resultCacheCount == 1, "长折线按累计顶点预算淘汰旧结果")
+    MeasurementCalculator.resetResultCache()
 
     let camera = MapCamera(center: CGPoint(x: 0.6, y: 0.4), zoomLevel: 12,
                            viewportSize: CGSize(width: 400, height: 300), tilePixelSize: 512, displayScale: 3)

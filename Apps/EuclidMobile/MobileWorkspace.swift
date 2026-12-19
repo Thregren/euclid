@@ -192,7 +192,7 @@ final class MobileWorkspace {
     var distanceText: String? {
         let points = isMeasuring ? draft : measurements.last?.points ?? []
         guard points.count >= 2 else { return nil }
-        return MeasureFormat.distance(GeoMeasurement(kind: .distance, points: points).result.totalLength)
+        return MeasureFormat.distance(MeasurementCalculator.evaluate(kind: .distance, points: points).totalLength)
     }
 
     private func saveChange() {

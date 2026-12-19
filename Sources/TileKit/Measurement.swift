@@ -272,15 +272,14 @@ public enum MeasurementCalculator {
         ring: [GeoCoordinate]? = nil
     ) -> CircleMetrics {
         if let ring {
-            return metrics(center: center, radius: radius, ring: ring)
+            return metrics(radius: radius, ring: ring)
         }
         return cache.circleMetrics(center: center, radius: radius) {
-            metrics(center: center, radius: radius, ring: Geodesy.circleRing(center: center, radius: radius))
+            metrics(radius: radius, ring: Geodesy.circleRing(center: center, radius: radius))
         }
     }
 
     private static func metrics(
-        center: GeoCoordinate,
         radius: Double,
         ring samples: [GeoCoordinate]
     ) -> CircleMetrics {
@@ -301,66 +300,66 @@ public enum MeasurementCalculator {
 
     /// 不走缓存求值：自检用它跟缓存路径逐字段对照，也供「确定只要算一次」的场合使用。
     public static func evaluateUncached(kind: MeasurementKind, points: [GeoCoordinate]) -> MeasurementResult {
-        var segments: [MeasurementSegment] = []
-        var cumulative = 0.0
-        var previousBearing: Double?
-
-        if points.count >= 2 {
-            for index in 0..<(points.count - 1) {
-                let inverse = Geodesy.inverse(from: points[index], to: points[index + 1])
-                cumulative += inverse.distance
-                var turn: Double?
-                if let previous = previousBearing {
-                    var delta = inverse.initialBearing - previous
-                    if delta > 180 { delta -= 360 }
-                    if delta < -180 { delta += 360 }
-                    turn = delta
-                }
-                segments.append(MeasurementSegment(
-                    index: index,
-                    length: inverse.distance,
-                    bearing: inverse.initialBearing,
-                    cumulative: cumulative,
-                    turn: turn
-                ))
-                previousBearing = inverse.initialBearing
-            }
-        }
-
         switch kind {
         case .point, .annotation:
             return MeasurementResult(segments: [], totalLength: 0)
-
         case .circle:
             return evaluateCircle(points: points)
-
-        case .distance:
-            var straight: Double?
-            if let first = points.first, let last = points.last, points.count >= 2 {
-                straight = Geodesy.distance(from: first, to: last)
-            }
-            return MeasurementResult(segments: segments, totalLength: cumulative, straightDistance: straight)
-
-        case .area:
-            guard points.count >= 3 else {
-                return MeasurementResult(segments: segments, totalLength: cumulative, area: nil)
-            }
-            let closing = Geodesy.inverse(from: points[points.count - 1], to: points[0])
-            var closingSegments = segments
-            closingSegments.append(MeasurementSegment(
-                index: segments.count,
-                length: closing.distance,
-                bearing: closing.initialBearing,
-                cumulative: cumulative + closing.distance
-            ))
-            return MeasurementResult(
-                segments: closingSegments,
-                totalLength: cumulative + closing.distance,
-                straightDistance: nil,
-                closingError: closing.distance,
-                area: Geodesy.area(of: points)
-            )
+        case .distance, .area:
+            return evaluatePath(points, closesArea: kind == .area)
         }
+    }
+
+    private static func evaluatePath(_ points: [GeoCoordinate], closesArea: Bool) -> MeasurementResult {
+        guard points.count >= 2 else { return MeasurementResult(segments: [], totalLength: 0) }
+        var segments: [MeasurementSegment] = []
+        segments.reserveCapacity(points.count)
+        var cumulative = 0.0
+        var previousBearing: Double?
+
+        for index in 0..<(points.count - 1) {
+            let inverse = Geodesy.inverse(from: points[index], to: points[index + 1])
+            cumulative += inverse.distance
+            var turn: Double?
+            if let previous = previousBearing {
+                var delta = inverse.initialBearing - previous
+                if delta > 180 { delta -= 360 }
+                if delta < -180 { delta += 360 }
+                turn = delta
+            }
+            segments.append(MeasurementSegment(
+                index: index,
+                length: inverse.distance,
+                bearing: inverse.initialBearing,
+                cumulative: cumulative,
+                turn: turn
+            ))
+            previousBearing = inverse.initialBearing
+        }
+
+        let first = points[0]
+        let last = points[points.count - 1]
+        guard closesArea else {
+            let straight = points.count == 2 ? cumulative : Geodesy.distance(from: first, to: last)
+            return MeasurementResult(segments: segments, totalLength: cumulative, straightDistance: straight)
+        }
+        guard points.count >= 3 else {
+            return MeasurementResult(segments: segments, totalLength: cumulative)
+        }
+        let closing = Geodesy.inverse(from: last, to: first)
+        cumulative += closing.distance
+        segments.append(MeasurementSegment(
+            index: segments.count,
+            length: closing.distance,
+            bearing: closing.initialBearing,
+            cumulative: cumulative
+        ))
+        return MeasurementResult(
+            segments: segments,
+            totalLength: cumulative,
+            closingError: closing.distance,
+            area: Geodesy.area(of: points)
+        )
     }
 
     /// 圆的周长、面积与半径。
@@ -438,36 +437,28 @@ final class MeasurementMetricsCache: @unchecked Sendable {
 
     private let lock = NSLock()
     private var results: [ResultKey: MeasurementResult] = [:]
-    private var resultOrder: [ResultKey] = []
+    private var resultOrder = FIFOQueue<ResultKey>()
+    private var pointCount = 0
     private var circles: [CircleKey: MeasurementCalculator.CircleMetrics] = [:]
-    private var circleOrder: [CircleKey] = []
+    private var circleOrder = FIFOQueue<CircleKey>()
     private var hitCount = 0
 
-    /// 结果的条目上限（一条折线的结果很小）。
-    private let resultLimit = MeasurementCalculator.resultCacheLimit
-    /// 圆的条目上限：每个圆要存 360 个采样点（约 6 KB），单独给一个更紧的额度。
+    /// 限制长折线编辑时保留的历史顶点及线段数，避免仅按条数淘汰时内存放大。
+    static let pointLimit = 128 * 1024
     private let circleLimit = 64
 
-    var hits: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return hitCount
-    }
-
-    var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return results.count + circles.count
-    }
+    var hits: Int { lock.withLock { hitCount } }
+    var count: Int { lock.withLock { results.count + circles.count } }
 
     func removeAll() {
-        lock.lock()
-        results.removeAll()
-        resultOrder.removeAll()
-        circles.removeAll()
-        circleOrder.removeAll()
-        hitCount = 0
-        lock.unlock()
+        lock.withLock {
+            results.removeAll()
+            resultOrder = FIFOQueue()
+            pointCount = 0
+            circles.removeAll()
+            circleOrder = FIFOQueue()
+            hitCount = 0
+        }
     }
 
     func result(
@@ -475,10 +466,21 @@ final class MeasurementMetricsCache: @unchecked Sendable {
         points: [GeoCoordinate],
         compute: () -> MeasurementResult
     ) -> MeasurementResult {
+        guard points.count <= Self.pointLimit else { return compute() }
         let key = ResultKey(kind: kind, points: points)
-        if let cached = lookup(results[key]) { return cached }
+        if let cached = lookup({ results[key] }) { return cached }
         let value = compute()
-        insert(value, for: key)
+        lock.withLock {
+            guard results[key] == nil else { return }
+            results[key] = value
+            resultOrder.append(key)
+            pointCount += key.points.count
+            while resultOrder.count > MeasurementCalculator.resultCacheLimit || pointCount > Self.pointLimit {
+                guard let oldest = resultOrder.popFirst() else { break }
+                results.removeValue(forKey: oldest)
+                pointCount -= oldest.points.count
+            }
+        }
         return value
     }
 
@@ -488,37 +490,25 @@ final class MeasurementMetricsCache: @unchecked Sendable {
         compute: () -> MeasurementCalculator.CircleMetrics
     ) -> MeasurementCalculator.CircleMetrics {
         let key = CircleKey(center: center, radius: radius)
-        if let cached = lookup(circles[key]) { return cached }
+        if let cached = lookup({ circles[key] }) { return cached }
         let value = compute()
-        lock.lock()
-        if circles[key] == nil {
+        lock.withLock {
+            guard circles[key] == nil else { return }
             circles[key] = value
             circleOrder.append(key)
-            while circleOrder.count > circleLimit {
-                circles.removeValue(forKey: circleOrder.removeFirst())
+            if circleOrder.count > circleLimit, let oldest = circleOrder.popFirst() {
+                circles.removeValue(forKey: oldest)
             }
         }
-        lock.unlock()
         return value
     }
 
-    /// 命中时记一笔并返回；未命中返回 nil（不在此处持锁做计算）。
-    private func lookup<T>(_ value: T?) -> T? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let value else { return nil }
-        hitCount += 1
-        return value
-    }
-
-    private func insert(_ value: MeasurementResult, for key: ResultKey) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard results[key] == nil else { return }
-        results[key] = value
-        resultOrder.append(key)
-        while resultOrder.count > resultLimit {
-            results.removeValue(forKey: resultOrder.removeFirst())
+    /// 字典下标必须在锁内求值。耗时的测地计算放在锁外，算圆时还会递归访问圆缓存。
+    private func lookup<T>(_ read: () -> T?) -> T? {
+        lock.withLock {
+            guard let value = read() else { return nil }
+            hitCount += 1
+            return value
         }
     }
 }

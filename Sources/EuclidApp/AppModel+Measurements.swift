@@ -328,21 +328,7 @@ extension AppModel {
                 setStatus("导出失败：画面还没渲染好", autoClearAfter: 8)
                 return
             }
-            // 写盘（几 MB）也放后台：主 actor 上的 Task 仍然是主线程，写盘会卡住界面。
-            let failure: String? = await Task.detached(priority: .userInitiated) {
-                do {
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                    try data.write(to: url, options: .atomic)
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
-            if let failure {
-                setStatus("导出失败：\(failure)", autoClearAfter: 8)
-            } else {
-                setStatus("已快速导出：\(directory.lastPathComponent)/\(name)", autoClearAfter: 8)
-            }
+            await writeViewExport(data, to: url, createDirectory: true, success: "已快速导出：\(directory.lastPathComponent)/\(name)", duration: 8)
         }
     }
 
@@ -382,19 +368,7 @@ extension AppModel {
                 setStatus("导出失败：画面还没渲染好", autoClearAfter: 8)
                 return
             }
-            let failure: String? = await Task.detached(priority: .userInitiated) {
-                do {
-                    try data.write(to: url, options: .atomic)
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
-            if let failure {
-                setStatus("导出失败：\(failure)", autoClearAfter: 8)
-            } else {
-                setStatus("已导出当前视图到 \(url.lastPathComponent)")
-            }
+            await writeViewExport(data, to: url, success: "已导出当前视图到 \(url.lastPathComponent)")
         }
     }
 
@@ -444,19 +418,24 @@ extension AppModel {
                 setStatus("导出失败：画面还没渲染好", autoClearAfter: 8)
                 return
             }
-            let failure: String? = await Task.detached(priority: .userInitiated) {
-                do {
-                    try data.write(to: url, options: .atomic)
-                    return nil
-                } catch {
-                    return error.localizedDescription
+            await writeViewExport(data, to: url, success: "已导出 PDF 到 \(url.lastPathComponent)")
+        }
+    }
+
+    /// PNG 和 PDF 统一在后台原子写入，只有快速导出需要创建目标目录。
+    private func writeViewExport(_ data: Data, to url: URL, createDirectory: Bool = false,
+                                 success: String, duration: TimeInterval = 4) async {
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                if createDirectory {
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                            withIntermediateDirectories: true)
                 }
+                try data.write(to: url, options: .atomic)
             }.value
-            if let failure {
-                setStatus("导出失败：\(failure)", autoClearAfter: 8)
-            } else {
-                setStatus("已导出 PDF 到 \(url.lastPathComponent)")
-            }
+            setStatus(success, autoClearAfter: duration)
+        } catch {
+            setStatus("导出失败：\(error.localizedDescription)", autoClearAfter: 8)
         }
     }
 

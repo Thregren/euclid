@@ -106,8 +106,7 @@ extension AppModel {
         invalidateElevationSampling()
     }
 
-    @discardableResult
-    func flushPersistentState() async -> String? {
+    func flushMeasurementArchives() async -> String? {
         // Archive reads may be merging edits made while a large document was loading.
         let reads = Array(measurementLoadTasks.values)
         for task in reads { await task.value }
@@ -115,6 +114,11 @@ extension AppModel {
             reportPersistenceFailure(failure)
             return failure
         }
+        return nil
+    }
+
+    @discardableResult
+    func flushPersistentState() async -> String? {
         if let failure = await saveWorkspaceSession(force: true) { return failure }
         persistenceFailure = nil
         return nil

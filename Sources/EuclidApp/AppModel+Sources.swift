@@ -70,10 +70,7 @@ extension AppModel {
     /// 重建「在线底图层」：签名没变就不动。
     func applyOnlineLayer(force: Bool = false) {
         let basemap = onlineBasemap
-        let signature = basemap.map {
-            // 基准要进签名：只改基准（模板与密钥都没动）时也得重装图层，否则偏移不会生效。
-            "\($0.template.id)|\($0.template.urlTemplate)|\($0.key)|\($0.datum.rawValue)"
-        }
+        let signature = basemap?.sourceKey
         guard force || signature != appliedOnlineSignature else { return }
         appliedOnlineSignature = signature
 

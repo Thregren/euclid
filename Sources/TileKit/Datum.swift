@@ -55,7 +55,7 @@ public enum Datum: String, Codable, Sendable, CaseIterable, Identifiable {
         let base = WebMercator.normalized(coordinate)
         let target = WebMercator.normalized(fromWGS84(coordinate))
         let ground = WebMercator.groundMetersPerWorldUnit(latitude: coordinate.latitude)
-        return CGPoint(x: (target.x - base.x) * ground, y: (target.y - base.y) * ground)
+        return CGPoint(x: (target.x - base.x) * ground, y: (base.y - target.y) * ground)
     }
 
     /// 偏移量（米），用于界面提示。

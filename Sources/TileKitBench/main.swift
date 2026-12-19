@@ -2,6 +2,11 @@ import CoreGraphics
 import Foundation
 import TileKit
 
+if CommandLine.arguments.contains("--render") {
+    await runRenderBenchmark()
+    exit(0)
+}
+
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--zip" {
     await runZipBenchmark(url: URL(fileURLWithPath: CommandLine.arguments[2]))
     exit(0)

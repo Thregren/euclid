@@ -3,7 +3,7 @@ import ImageIO
 import TileKit
 import UniformTypeIdentifiers
 
-struct SessionLayer: Codable, Sendable {
+struct SessionLayer: Codable, Equatable, Sendable {
     var id: String
     var sourceID: String
     var kind: String
@@ -41,7 +41,7 @@ extension WorkspaceViewpoint {
     }
 }
 
-struct SessionTab: Codable, Sendable {
+struct SessionTab: Codable, Equatable, Sendable {
     var id: UUID
     var title: String
     var customName: String?
@@ -62,7 +62,7 @@ struct SessionTab: Codable, Sendable {
     }
 }
 
-struct SessionDocument: Codable, Sendable {
+struct SessionDocument: Codable, Equatable, Sendable {
     var version = 2
     var activeTab: UUID?
     var tabs: [SessionTab]
@@ -101,7 +101,8 @@ actor WorkspaceSessionDisk {
     private struct OnlineConfiguration: Codable { let template: TileSourceTemplate; let key: String? }
     private let fileURL: URL?
     private let credentials: any WorkspaceCredentialStore
-    private var previous: Data?
+    /// 相同快照共享数组存储，定时保存时先比较，跳过整份工作区的 JSON 编码。
+    private var previous: SessionDocument?
     private var missingLayers: [UUID: [SessionLayer]] = [:]
     private var credentialReferences: [Data: String] = [:]
     private var notice: String?
@@ -165,7 +166,6 @@ actor WorkspaceSessionDisk {
             retainedMissing[merged.tabs[index].id] = retained
         }
         let protected = try protectedDocument(merged)
-        let data = try encode(protected)
         let directory = url.deletingLastPathComponent().appending(path: "workspace-assets")
         if !assets.isEmpty { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         // Repair a missing asset even if the document itself has not changed.
@@ -181,12 +181,12 @@ actor WorkspaceSessionDisk {
             guard CGImageDestinationFinalize(encoder) else { throw WorkspaceSessionError.invalidAsset }
             try RecoverableFile.write(bytes as Data, to: destination, backups: 0)
         }
-        guard previous != data || !FileManager.default.fileExists(atPath: url.path) else {
+        guard previous != protected || !FileManager.default.fileExists(atPath: url.path) else {
             missingLayers = retainedMissing
             return
         }
-        try RecoverableFile.write(data, to: url)
-        previous = data
+        try RecoverableFile.write(encode(protected), to: url)
+        previous = protected
         missingLayers = retainedMissing
         do { try collectUnusedAssets(at: url) }
         catch { notice = "工作区已保存，但旧分析图像未能清理：\(error.localizedDescription)" }
@@ -244,7 +244,7 @@ actor WorkspaceSessionDisk {
             loaded.append(SessionLoadedTab(recipe: tab, layers: layers))
         }
         // Do not rewrite an unchanged restored workspace merely because JSON key ordering differed.
-        previous = recovered.recovered ? nil : try? encode(document)
+        previous = recovered.recovered ? nil : document
         return (document, loaded)
     }
 

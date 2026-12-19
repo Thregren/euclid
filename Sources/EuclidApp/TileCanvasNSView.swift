@@ -64,8 +64,6 @@ final class TileCanvasNSView: NSView {
         stack.refreshGridAppearance(stroke: gridStrokeColor)
         return stack
     }
-    /// 适配窗口用的默认范围（数据范围算出来之前 / 在线底图）。
-    /// 在线底图的适配范围（没有本地数据时用它对齐窗口）。
     /// 数据集已就位但数据范围还在算：这段时间不铺图（见 `setLocal`）。
     var awaitingExtent = false
     var extentRect: CGRect?
@@ -246,6 +244,7 @@ final class TileCanvasNSView: NSView {
 
     var onViewportChanged: ((ViewportSnapshot) -> Void)?
     var onWorkspaceViewpointChanged: ((WorkspaceViewpoint) -> Void)?
+    var onSwipeFractionChanged: ((CGFloat) -> Void)?
     var onTileStatsChanged: ((Int, Int) -> Void)?
     var onFirstLayout: (() -> Void)?
 
@@ -755,7 +754,7 @@ final class TileCanvasNSView: NSView {
         anchorLayer?.grid ?? layers.last?.grid ?? .webMercator
     }
 
-    /// 把两条图层都同步一遍：下层先铺，上层后铺，叠加顺序天然正确。
+    /// 按模型顺序从下往上同步活动图层。
     /// 重铺图层（输入处理的每条路径最后都要调它，故不加 `private`）。
     func syncLayers() {
         let traceStarted = Self.tracesSync ? CFAbsoluteTimeGetCurrent() : 0
@@ -783,26 +782,10 @@ final class TileCanvasNSView: NSView {
         adoptZoomBoundsToViewport()
         // 新建的图层栈可能还没被 `layout()` 量过尺寸（拖放 / 切数据都不会再触发它）。
         syncHostLayerFrames()
-        for stack in stacks.values {
-            stack.updateSortCenter(camera.center)
-            stack.reducesMotion = InterfaceStyle.reducesMotion
-        }
-        // 拖窗口期间先不做预取这类后台活；拖动视图时反过来要预取，边上才有图。
-        for stack in stacks.values {
-            stack.defersBackgroundWork = defersTileWork
-            stack.isInteracting = isGestureActive
-        }
-        // 拖窗口期间只挪图层、不取图；拖动视图时照常取（见 `defersTileWork`）。
         let loadsTiles = !defersTileWork
-
-        let activeStacks = orderedStacks.filter { $0.isActive }
+        let activeStacks = orderedStacks.filter(\.isActive)
         guard !activeStacks.isEmpty, !awaitingExtent else {
-            for stack in stacks.values {
-                _ = stack.sync(
-                    camera: camera, viewportSize: bounds.size,
-                    displayScale: displayScale, showGrid: false, loadsTiles: loadsTiles
-                )
-            }
+            // 等待首个数据范围时相机尚未定位，避免给临时视野排队取图。
             refreshOverlay()
             reportTileStats(loadedTiles: 0, missingTiles: 0, loadsTiles: loadsTiles)
             reportViewport(visibleTiles: 0)
@@ -812,11 +795,14 @@ final class TileCanvasNSView: NSView {
         // 网格画在基准层（你正在判读的那份瓦片）上。
         // 没有基准层时退到最上面那一层；一层都没有时 `gridOwner` 是 nil，网格就不画（`===` 收 nil）。
         let gridOwner = anchorLayer.flatMap { stacks[$0.id] } ?? activeStacks.last
-        var frames: [TileLayerFrame] = []
+        let reducesMotion = InterfaceStyle.reducesMotion
         var visibleTiles = 0
         var loadedTiles = 0
         var missingTiles = 0
-        for stack in orderedStacks where stack.isActive {
+        for stack in activeStacks {
+            stack.reducesMotion = reducesMotion
+            stack.defersBackgroundWork = !loadsTiles
+            stack.isInteracting = isGestureActive
             let frame = stack.sync(
                 camera: camera,
                 viewportSize: bounds.size,
@@ -825,7 +811,7 @@ final class TileCanvasNSView: NSView {
                 loadsTiles: loadsTiles
             )
             if let frame {
-                frames.append(frame)
+                if Self.tracesView { Self.traceView(layer: frame, camera: camera, zoomBounds: zoomBounds) }
                 visibleTiles = max(visibleTiles, frame.needed)
                 loadedTiles += frame.loaded
                 missingTiles += frame.missing
@@ -833,11 +819,10 @@ final class TileCanvasNSView: NSView {
         }
 
         refreshOverlay()
-        for frame in frames { Self.traceView(layer: frame, camera: camera, zoomBounds: zoomBounds) }
         dumpLayersIfRequested()
         reportTileStats(loadedTiles: loadedTiles, missingTiles: missingTiles, loadsTiles: loadsTiles)
         reportViewport(visibleTiles: visibleTiles)
-        traceDetail = "需要 \(visibleTiles) 片 · 已上屏 \(loadedTiles) · 缺 \(missingTiles)"
+        if Self.tracesSync { traceDetail = "需要 \(visibleTiles) 片 · 已上屏 \(loadedTiles) · 缺 \(missingTiles)" }
         writeAccessibilityZoom(currentDataZoom)
     }
 

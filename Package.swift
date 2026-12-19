@@ -22,7 +22,7 @@ let package = Package(
             name: "TileKitCheck",
             dependencies: ["TileKit", "TileRendering"]
         ),
-        .executableTarget(name: "TileKitBench", dependencies: ["TileKit"]),
+        .executableTarget(name: "TileKitBench", dependencies: ["TileKit", "TileRendering"]),
         .executableTarget(name: "TileTools", dependencies: ["TileKit"]),
     ]
 )

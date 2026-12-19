@@ -1044,10 +1044,12 @@ func rasterCheck(url: URL) async {
     let overview = dataset.renderOverview(maxPixelSize: 1024)
     let overviewMilliseconds = Date().timeIntervalSince(start) * 1000
     expect(overview != nil, "应能渲染整幅概览")
+    var overviewAlpha: Double?
     if let overview, let pixels = rgbaBytes(of: overview) {
         var alphaSum = 0
         for index in stride(from: 3, to: pixels.count, by: 4) { alphaSum += Int(pixels[index]) }
         let meanAlpha = Double(alphaSum) / Double(pixels.count / 4) / 255
+        overviewAlpha = meanAlpha
         print(String(format: "  整幅概览 %d×%d：%.0f ms，平均 alpha %.4f",
                      overview.width, overview.height, overviewMilliseconds, meanAlpha))
         expect(meanAlpha > 0.55 && meanAlpha < 0.75,
@@ -1059,8 +1061,7 @@ func rasterCheck(url: URL) async {
     let coarse = dataset.renderOverview(maxPixelSize: 2048)
     dump(coarse, "overview-2048.png")
 
-    // 深缩放时的单块瓦片：与上面那份概览用的是同一级数据，
-    // 因此它必须同样密实（中心区域本来就是不透明的）。
+    // 小幅影像可能完整落在一块瓦片内，瓦片中未被影像覆盖的区域应当透明。
     let tileZoom = max(0, Int(dataset.maximumDataZoom.rounded(.down)) - 1)
     let tileCount = Double(1 << tileZoom)
     let sourceTile = SlippyTile(
@@ -1077,7 +1078,15 @@ func rasterCheck(url: URL) async {
         let meanAlpha = Double(alphaSum) / Double(pixels.count / 4) / 255
         print(String(format: "  深缩放瓦片 z%d/%d/%d：%.0f ms，平均 alpha %.4f",
                      tileZoom, sourceTile.x, sourceTile.y, tileMilliseconds, meanAlpha))
-        expect(meanAlpha > 0.9, "深缩放瓦片应密实（中心区域不透明，实际平均 alpha \(meanAlpha)）")
+        let tileRect = sourceTile.worldRect
+        if tileRect.contains(rect), let overviewAlpha {
+            let coverage = Double(rect.width / tileRect.width * (rect.height / tileRect.height))
+            let coveredAlpha = meanAlpha / coverage
+            expectClose(coveredAlpha, overviewAlpha, accuracy: 0.08,
+                        "完整落在瓦片内的小图按实际覆盖面积核对平均 alpha")
+        } else {
+            expect(meanAlpha > 0.9, "深缩放瓦片应密实（中心区域不透明，实际平均 alpha \(meanAlpha)）")
+        }
     } else {
         expect(false, "深缩放瓦片应能取到图（z\(tileZoom)）")
     }

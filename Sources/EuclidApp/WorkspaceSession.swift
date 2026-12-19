@@ -20,24 +20,19 @@ extension AppModel {
     }
     @discardableResult
     func saveWorkspaceSession(force: Bool = false) async -> String? {
-        guard sessionEnabled else { return nil }
+        guard sessionEnabled else { return force ? await flushMeasurementArchives() : nil }
         if isRestoringSession { return force ? "工作区仍在恢复，请稍后再退出" : nil }
         if !force && (isScanning || isResolvingExtent) { return nil }
         // Measurement archives commit first. A session is never the newer durable generation,
         // so recovery can prefer a present archive without resurrecting an older session copy.
-        let reads = Array(measurementLoadTasks.values)
-        for task in reads { await task.value }
-        if let failure = await measurementPersistence.flush() {
-            reportPersistenceFailure(failure)
-            return failure
-        }
+        if let failure = await flushMeasurementArchives() { return failure }
         if force { canvas.commitViewportInteraction() }
         var assets: [SessionAsset] = []
         let tabs = workspaceTabs.map { tab in
             let recipes = tab.layers.map { layer in
                 var recipe = SessionLayer(id: layer.id, sourceID: layer.sourceID, kind: layer.kind.rawValue,
                     name: layer.name, opacity: layer.opacity, isVisible: layer.isVisible,
-                    isAnchor: layer.isAnchor, datum: Datum(rawValue: layer.sourceKey.components(separatedBy: "|").last ?? "") ?? .wgs84)
+                    isAnchor: layer.isAnchor, datum: layer.datum)
                 if let online = layer.source as? RemoteTileSource { recipe.template = online.template; recipe.key = online.key }
                 if let source = layer.source as? ImageTileSource {
                     let name = FileIdentity.hash(layer.id + layer.sourceKey) + ".png"
@@ -115,10 +110,9 @@ extension AppModel {
             tab.selectedSourceID = saved.selectedSourceID; tab.selectedLayerID = saved.selectedLayerID
             tab.normalizeAnchor()
             tab.appliedLocalDatasetID = tab.selectedSourceID
-            tab.usesOnlineBasemap = tab.layers.contains { $0.kind == .online }
-            if let online = item.layers.first(where: { $0.recipe.kind == "online" })?.recipe, let template = online.template {
-                tab.appliedOnlineSignature = "\(template.id)|\(template.urlTemplate)|\(online.key ?? "")|\(online.datum.rawValue)"
-            }
+            let online = tab.layers.first { $0.kind == .online }
+            tab.usesOnlineBasemap = online != nil
+            tab.appliedOnlineSignature = online?.sourceKey
             tab.viewpoint = saved.workspaceViewpoint
             if let id = tab.selectedSourceID, let source = item.layers.first(where: { $0.dataset?.id == id }) { tab.extent = source.extent }
             else if let id = tab.selectedSourceID, let raster = tab.rasters.first(where: { $0.id == id }) { tab.extent = raster.extent }

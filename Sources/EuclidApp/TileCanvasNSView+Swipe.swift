@@ -36,6 +36,7 @@ extension TileCanvasNSView {
     func setSwipeFraction(_ fraction: CGFloat) {
         guard swipeIsActive else { return }
         swipeFraction = Self.swipeFractionRange.clamped(fraction)
+        onSwipeFractionChanged?(swipeFraction)
         applySwipe()
     }
 

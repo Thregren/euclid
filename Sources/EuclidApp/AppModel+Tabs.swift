@@ -25,6 +25,7 @@ final class WorkspaceTab: Identifiable {
     var appliedLocalDatasetID: TileDataset.ID?
     var appliedOnlineSignature: String?
     var swipePivotLayerID: String?
+    @ObservationIgnored var swipeFraction: CGFloat = 0.5
     @ObservationIgnored var viewpoint: WorkspaceViewpoint?
     let measurements = MeasurementStore()
     @ObservationIgnored var measurementSourcePath: String?
@@ -165,7 +166,7 @@ extension AppModel {
         download.attribution = online.template.attribution
         download.terms = online.template.terms
         download.key = online.key ?? ""
-        download.datum = Datum(rawValue: layer.sourceKey.components(separatedBy: "|").last ?? "") ?? .wgs84
+        download.datum = layer.datum
     }
 
     func activateWorkspaceTab(_ id: UUID) {

@@ -9,6 +9,13 @@ public enum TileDataTools {
         guard datasets.count == 1, let dataset = datasets.first else { throw MBTilesError.invalid("请指定单个瓦片数据集、ZIP 所在数据集或 MBTiles 文件") }
         return dataset
     }
+
+    /// 最高层级的瓦片总数可达 2^60。全宽整数乘除保留两个端点，也不会越过最后一行。
+    package static func samplePosition(index: Int, count: Int, total: Int) -> Int {
+        guard count > 1 else { return total / 2 }
+        return (count - 1).dividingFullWidth(index.multipliedFullWidth(by: total - 1)).quotient
+    }
+
     public static func checkCoverage(dataset: TileDataset, bounds: GeoBounds?, zoomRange: ClosedRange<Int>?,
                                      samples: Int = 128) async throws -> [String: Int] {
         let source = dataset.source
@@ -28,7 +35,7 @@ public enum TileDataTools {
             let columns = range.columns.count, total = columns * range.rows.count, count = min(perLevel, total)
             for index in 0..<count {
                 try Task.checkCancellation()
-                let position = count == 1 ? total / 2 : Int(Double(index) * Double(total - 1) / Double(count - 1))
+                let position = samplePosition(index: index, count: count, total: total)
                 let tile = SlippyTile(zoom: zoom, x: range.columns.lowerBound + position % columns,
                                       y: range.rows.lowerBound + position / columns)
                 checked += 1

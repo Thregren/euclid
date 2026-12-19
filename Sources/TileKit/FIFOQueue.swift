@@ -5,7 +5,6 @@ package struct FIFOQueue<Element> {
 
     package var count: Int { storage.count - head }
     package var isEmpty: Bool { count == 0 }
-    package var elements: [Element] { storage[head...].compactMap { $0 } }
 
     package init() {}
 
@@ -27,7 +26,11 @@ package struct FIFOQueue<Element> {
     }
 
     package mutating func removeAll(where predicate: (Element) -> Bool) {
-        storage = storage[head...].compactMap { $0 }.filter { !predicate($0) }.map { Optional($0) }
+        // 过滤时一并压缩已消费的前缀，保持存活元素的相对顺序。
+        storage.removeAll { slot in
+            guard let element = slot else { return true }
+            return predicate(element)
+        }
         head = 0
     }
 }

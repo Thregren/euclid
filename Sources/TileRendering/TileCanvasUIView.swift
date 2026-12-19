@@ -13,7 +13,7 @@ public final class TileCanvasUIView: UIView, UIGestureRecognizerDelegate {
     )
     public var onCoordinateTapped: ((GeoCoordinate) -> Void)?
     public var onViewportChanged: ((MapCamera) -> Void)?
-    public var showsGrid = false { didSet { sync() } }
+    public var showsGrid = false { didSet { if oldValue != showsGrid { sync() } } }
     private var sourceExtent: CGRect?
     private var needsFit = false
     private var panning = false
@@ -36,7 +36,7 @@ public final class TileCanvasUIView: UIView, UIGestureRecognizerDelegate {
         clipsToBounds = true
         backgroundColor = .systemBackground
         layer.addSublayer(tileStack.hostLayer)
-        tileStack.needsSync = { [weak self] in self?.sync() }
+        tileStack.needsSync = { [weak self] in self?.syncTiles() }
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pan.delegate = self
@@ -139,12 +139,11 @@ public final class TileCanvasUIView: UIView, UIGestureRecognizerDelegate {
         // geographic center and map points per world unit between input gestures.
         tileStack.reducesMotion = UIAccessibility.isReduceMotionEnabled
         tileStack.isInteracting = panning || pinching
-        tileStack.updateSortCenter(camera.center)
+        if tileStack.isInteracting { tileStack.defersBackgroundWork = false }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        tileStack.hostLayer.frame = bounds
-        _ = tileStack.sync(camera: camera, viewportSize: bounds.size, displayScale: camera.displayScale,
-                           showGrid: showsGrid)
+        if tileStack.hostLayer.frame != bounds { tileStack.hostLayer.frame = bounds }
+        syncTiles()
         CATransaction.commit()
         let value = "层级 \(Int(camera.zoomLevel.rounded()))"
         if accessibilityValue != value { accessibilityValue = value }
@@ -152,6 +151,13 @@ public final class TileCanvasUIView: UIView, UIGestureRecognizerDelegate {
             lastReportedCamera = camera
             onViewportChanged?(camera)
         }
+    }
+
+    /// 瓦片回调只补图，避免重复执行适配、缩放边界与辅助功能通知。
+    private func syncTiles() {
+        guard !suspended, bounds.width > 1, bounds.height > 1 else { return }
+        _ = tileStack.sync(camera: camera, viewportSize: bounds.size, displayScale: camera.displayScale,
+                           showGrid: showsGrid)
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
@@ -185,8 +191,11 @@ public final class TileCanvasUIView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleMemoryWarning() {
         tileStack.cancelRequests()
         tileStack.trimCache(toFraction: 0.25)
-        Task { await TileResourceManager.handleMemoryPressure(critical: true) }
-        RasterCache.trim(toFraction: 0.25)
+        tileStack.defersBackgroundWork = true
+        Task { [weak self] in
+            await TileResourceManager.handleMemoryPressure(critical: true)
+            self?.syncTiles()
+        }
     }
 
     @objc private func suspendRequests() { suspended = true; tileStack.cancelRequests() }

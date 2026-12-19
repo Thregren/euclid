@@ -62,6 +62,7 @@ struct MapLayer: Identifiable {
     /// 瓦片编号的网格。经纬度网格（EPSG:4490）的行按纬度等分，
     /// 铺到墨卡托世界里同一层每张瓦片的高度都不一样，铺图与读数都要按它算。
     var grid: TileGrid = .webMercator
+    var datum: Datum = .wgs84
     /// 在线底图按地图约定（瓦片铺满自身像素数），本地影像按设备像素 1:1。
     var followsDisplayScale: Bool
     var maximumDataZoom: Double
@@ -87,12 +88,16 @@ final class CanvasController {
 
     func attach(_ view: TileCanvasNSView) {
         self.view?.onWorkspaceViewpointChanged = nil
+        self.view?.onSwipeFractionChanged = nil
         self.view?.onFirstLayout = nil
         self.view = view
         view.areaUnit = areaUnit
         view.onDeleteLayer = onDeleteLayer
         view.boundsPicker = boundsPicker
         view.boundsPickCancel = boundsPickCancel
+        view.onSwipeFractionChanged = { [weak self] fraction in
+            self?.workspaceTab?.swipeFraction = fraction
+        }
         view.onWorkspaceViewpointChanged = { [weak self] viewpoint in
             guard let self, !self.isPresentingTab, let tab = self.workspaceTab,
                   tab.viewpoint != viewpoint else { return }
@@ -121,7 +126,7 @@ final class CanvasController {
         if let viewpoint = tab.viewpoint, !tab.layers.isEmpty {
             restoreWorkspaceViewpoint(viewpoint)
         }
-        view.setSwipe(pivotLayerID: tab.swipePivotLayerID)
+        view.setSwipe(pivotLayerID: tab.swipePivotLayerID, fraction: tab.swipeFraction)
         if !tab.layers.isEmpty, !view.awaitingExtent {
             tab.viewpoint = WorkspaceViewpoint(camera: view.effectiveCamera)
         }

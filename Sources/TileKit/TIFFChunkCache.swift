@@ -260,12 +260,10 @@ package final class TIFFChunkCache: @unchecked Sendable {
     package func invalidate(path: String) {
         var doomed: TIFFSourceFile?
         lock.lock()
-        let keys = order.elements.filter { $0.path == path }
-        if !keys.isEmpty {
-            order.removeAll { $0.path == path }
-            for key in keys {
-                if let dropped = pixels.removeValue(forKey: key) { bytes -= dropped.count }
-            }
+        order.removeAll { key in
+            guard key.path == path else { return false }
+            if let dropped = pixels.removeValue(forKey: key) { bytes -= dropped.count }
+            return true
         }
         for key in Array(pending.keys) where key.path == path { pending[key] = nil }
         if let entry = readers[path] {

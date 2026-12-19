@@ -50,8 +50,10 @@ public enum RecoverableFile {
         }
         guard information.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
         guard information.st_size >= 0, information.st_size <= maximumBytes else { throw RecoverableFileError.tooLarge }
-        let data = try handle.read(upToCount: Int(maximumBytes) + 1) ?? Data()
+        // 按实际文件大小读取，多读一个字节探测并发增长，避免小文件也按上限分配缓冲。
+        let data = try handle.read(upToCount: Int(information.st_size) + 1) ?? Data()
         guard data.count <= maximumBytes else { throw RecoverableFileError.tooLarge }
+        guard data.count == information.st_size else { throw POSIXError(.EIO) }
         return data
     }
 

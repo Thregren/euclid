@@ -11,6 +11,9 @@ struct OnlineBasemap: Hashable, Sendable {
     /// 数据源的坐标基准：高德 / 腾讯要选 GCJ-02，百度选 BD-09，其余保持 WGS84。
     var datum: Datum = .wgs84
 
+    /// 改基准也要刷新图层，签名仅用于判断来源是否变化。
+    var sourceKey: String { "\(template.id)|\(template.urlTemplate)|\(key)|\(datum.rawValue)" }
+
     var name: String { template.name }
     var attribution: String { template.attribution }
     var terms: String { template.terms }

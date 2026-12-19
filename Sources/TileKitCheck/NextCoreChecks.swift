@@ -6,9 +6,50 @@ import TileKit
 
 private final class CheckSignal: @unchecked Sendable {
     private let lock = NSLock()
-    private var marked = false
-    func mark() { lock.withLock { marked = true } }
-    var value: Bool { lock.withLock { marked } }
+    private var marks = 0
+    func mark() { lock.withLock { marks += 1 } }
+    var count: Int { lock.withLock { marks } }
+    var value: Bool { count > 0 }
+}
+
+@MainActor
+private func checkOverviewSharing(root: URL, png: Data) async throws {
+    let directory = root.appending(path: "overviews")
+    let url = root.appending(path: "overview|shared.tif")
+    try png.write(to: url)
+    let cache = RasterOverviewCache(directory: directory)
+    let renders = CheckSignal()
+    let key = RasterOverviewCache.key(fileURL: url, tileSize: 256)
+    let file = directory.appending(path: RasterOverviewCache.fileName(for: key) + ".jpg")
+    await withTaskGroup(of: Void.self) { group in
+        for _ in 0..<32 {
+            group.addTask {
+                await cache.scheduleGeneration(fileURL: url, tileSize: 256) {
+                    renders.mark()
+                    return ImageDecoder.decode(png)
+                }
+            }
+        }
+    }
+    for _ in 0..<500 {
+        if FileManager.default.fileExists(atPath: file.path) { break }
+        try await Task.sleep(for: .milliseconds(3))
+    }
+    expect(renders.count == 1 && FileManager.default.fileExists(atPath: file.path),
+           "并发瓦片只生成一份持久概览，路径含分隔符也可用")
+    await cache.trimMemory()
+    await cache.scheduleGeneration(fileURL: url, tileSize: 256) {
+        renders.mark()
+        return nil
+    }
+    let restored = await cache.memoryImage(forKey: key)
+    expect(restored?.width == 16 && renders.count == 1, "生成入口命中磁盘时直接回填内存，不重复渲染")
+    try Data([1, 2]).write(to: url, options: .atomic)
+    expect(await cache.readyImage(fileURL: url, tileSize: 256) == nil, "同路径替换影像后不复用旧概览")
+    expect(!RasterOverviewCache.qualifiesLargeImage(pixelWidth: 7999, pixelHeight: 5000)
+           && RasterOverviewCache.qualifiesLargeImage(pixelWidth: 8000, pixelHeight: 5000)
+           && RasterOverviewCache.qualifiesLargeImage(pixelWidth: .max, pixelHeight: .max),
+           "大图概览阈值按实际像素数判断，极端尺寸不溢出")
 }
 
 private actor RetryFetcher: TileFetching {
@@ -84,6 +125,12 @@ func runNextCoreChecks() async {
         let rowCost = archive.rowCacheCost
         archive.trimRows(toFraction: 0.5)
         expect(archive.rowCacheCost <= rowCost / 2 && archive.rowCacheCost > 0, "行缓存按实际占用比例裁剪，不按最大容量计算")
+        let total = 1 << 60
+        let positions = (0..<128).map { TileDataTools.samplePosition(index: $0, count: 128, total: total) }
+        expect(positions.first == 0 && positions.last == total - 1 && Set(positions).count == 128,
+               "z30 全球覆盖抽样保留首末瓦片且不会越界")
+        expect(TileDataTools.samplePosition(index: 0, count: 1, total: 9) == 4, "单样本选取覆盖范围中点")
+        try await checkOverviewSharing(root: root, png: png)
         let overviewStarted = CheckSignal(), overviewEnded = CheckSignal()
         let overviewFile = root.appending(path: "cancel-overview")
         try Data([1]).write(to: overviewFile)

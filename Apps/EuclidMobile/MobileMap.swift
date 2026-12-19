@@ -55,6 +55,7 @@ fileprivate final class MobileMeasurementOverlay: UIView {
         super.init(frame: .zero)
         backgroundColor = .clear
         isOpaque = false
+        isHidden = true
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
         contentMode = .redraw
@@ -66,14 +67,15 @@ fileprivate final class MobileMeasurementOverlay: UIView {
     func updateCamera(_ camera: MapCamera) {
         guard self.camera != camera else { return }
         self.camera = camera
-        setNeedsDisplay()
+        if !isHidden { setNeedsDisplay() }
     }
 
     func updatePoints(measurements: [GeoMeasurement], draft: [GeoCoordinate]) {
         guard self.measurements != measurements || self.draft != draft else { return }
         self.measurements = measurements
         self.draft = draft
-        setNeedsDisplay()
+        isHidden = draft.isEmpty && measurements.allSatisfy(\.points.isEmpty)
+        if !isHidden { setNeedsDisplay() }
     }
 
     override func draw(_ rect: CGRect) {

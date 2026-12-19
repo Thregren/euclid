@@ -2,42 +2,70 @@ import CoreGraphics
 import Foundation
 import QuartzCore
 import TileKit
+
 extension TileLayerStack {
-    func requestMissingTiles(needed: Set<SlippyTile>, provider: TileProvider) {
-        let currentGeneration = generation
-        let outstanding = tileTasks.count
-        guard outstanding < maximumConcurrentRequests else { return }
-        // 只按「自己的图还没上屏、没有在途请求、也不是已确认缺片」判断是否要取图。
-        // 注意不能只看 `contents == nil`：祖先贴图先顶上时图层也有内容，但自己的图仍要取。
-        var pending: [SlippyTile] = needed.filter { tile in
-            layerImageSource[tile] != tile
-                && tileTasks[tile] == nil
-                && !(missingTiles[tile].map { $0 > Date() } ?? false)
+    /// 同一视野补图时复用中心优先的顺序，正常取图与祖先兜底走同一份排序。
+    func scheduleLoads(window: TileWindow, visible: [SlippyTile], provider: TileProvider, now: Date,
+                       settled: Bool, needsFallback: Bool) {
+        // 暂停会取消定时器，恢复时即使没有新的缺片也要重新唤醒。
+        if nextRetry == nil, let deadline = missingTiles.values.min() { scheduleRetry(at: deadline) }
+        let moved = window != lastLoadWindow
+        let load = (moved || !settled) && tileTasks.count < maximumConcurrentRequests
+        let fallback = needsFallback && window.zoom > dataZoomRange.lowerBound && fallbackTasks.count < Self.maximumFallbackLookups
+        guard load || fallback else { return }
+
+        let candidates: [SlippyTile]
+        if moved && load {
+            lastLoadWindow = window
+            let ring = surroundingTiles(zoom: window.zoom, columns: window.columns, rows: window.rows,
+                                        margin: outwardMarginTiles, limit: Self.surroundingTileLimit)
+            // 只有视野变化的第一批取图包含外圈，后续补图只在可见范围内排队。
+            if settled && !fallback {
+                candidates = prioritized(ring)
+            } else {
+                candidates = prioritized(visible + ring)
+                orderedVisible = candidates.filter(window.contains)
+            }
+        } else {
+            if orderedVisible == nil { orderedVisible = prioritized(visible) }
+            candidates = orderedVisible ?? []
         }
-        guard !pending.isEmpty else { return }
+        if load { requestMissingTiles(in: candidates, provider: provider, now: now) }
+        if fallback { applyFallbackImages(in: orderedVisible ?? visible, provider: provider) }
+    }
 
-        // 靠近视图中心的瓦片优先加载。
-        let center = cameraCenter
-        pending = pending.map { (tile: $0, distance: distanceSquared($0, center: center)) }
+    private func prioritized(_ tiles: [SlippyTile]) -> [SlippyTile] {
+        let center = sortCenter ?? layout?.camera.center ?? CGPoint(x: 0.5, y: 0.5)
+        return tiles.map { (tile: $0, distance: distanceSquared($0, center: center)) }
             .sorted { $0.distance < $1.distance }.map(\.tile)
+    }
 
-        let budget = max(0, maximumConcurrentRequests - outstanding)
-        Self.tileRequestCount += min(budget, pending.count)
-        for tile in pending.prefix(budget) {
+    private func requestMissingTiles(in candidates: [SlippyTile], provider: TileProvider, now: Date) {
+        let currentGeneration = generation
+        for tile in candidates {
+            guard tileTasks.count < maximumConcurrentRequests else { break }
+            // 祖先贴图不是自己的图，仍需继续取原片。
+            guard layerImageSource[tile] != tile, tileTasks[tile] == nil else { continue }
+            if let deadline = missingTiles[tile], deadline > now { continue }
+            Self.tileRequestCount += 1
             tileTasks[tile] = Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard !Task.isCancelled else { return }
                 let image = await provider.image(for: tile)
-                guard !Task.isCancelled, self.generation == currentGeneration else { return }
+                let retry = image == nil ? await provider.retryDate(for: tile) : nil
+                // 跨 actor 等待期间可能切换数据源，最后一次挂起后再提交结果。
+                guard let self, !Task.isCancelled, self.generation == currentGeneration else { return }
                 self.tileTasks[tile] = nil
                 guard let image else {
                     if self.missingTiles.count >= Self.missingTileLimit {
                         self.missingTiles.removeAll(keepingCapacity: true)
                     }
-                    self.missingTiles[tile] = await provider.retryDate(for: tile) ?? Date().addingTimeInterval(1)
-                    self.scheduleRetry()
+                    let deadline = retry ?? Date().addingTimeInterval(1)
+                    self.missingTiles[tile] = deadline
+                    self.scheduleRetry(at: deadline)
                     self.scheduleRefill()
                     return
                 }
+                self.missingTiles[tile] = nil
                 if let layer = self.tileLayers[tile] {
                     if let interval = self.firstTileInterval { TilePerformance.end(interval); self.firstTileInterval = nil }
                     // 首次出现也做一次很短的淡入：瓦片是按解码完成的先后落下来的，
@@ -51,17 +79,21 @@ extension TileLayerStack {
         }
     }
 
-    func scheduleRetry() {
+    /// 缺片集中返回时只维护最早的唤醒时间，避免每来一片都扫描整张负缓存。
+    private func scheduleRetry(at deadline: Date) {
+        if let nextRetry, nextRetry <= deadline { return }
         retryTask?.cancel()
-        guard let next = missingTiles.values.min() else { return }
-        let delay = max(0.05, next.timeIntervalSinceNow)
+        nextRetry = deadline
+        let delay = max(0.05, deadline.timeIntervalSinceNow)
         retryTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.retryTask = nil
-            self.missingTiles = self.missingTiles.filter { $0.value > Date() }
+            self.nextRetry = nil
+            let now = Date()
+            self.missingTiles = self.missingTiles.filter { $0.value > now }
+            if let next = self.missingTiles.values.min() { self.scheduleRetry(at: next) }
             self.scheduleRefill()
-            if !self.missingTiles.isEmpty { self.scheduleRetry() }
         }
     }
 
@@ -79,16 +111,13 @@ extension TileLayerStack {
     }
 
     /// 背景层跟着相机走，缩放平移时始终保持与当前层级对齐。
-    func updateBackdropFrames(camera: MapCamera, offset: CGPoint) {
+    func updateBackdropFrames(camera: MapCamera) {
         guard !backdropLayers.isEmpty else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (tile, layer) in backdropLayers {
             let world = grid.worldRect(zoom: tile.zoom, column: tile.x, row: tile.y)
-            let origin = camera.layerPoint(forWorldPoint: CGPoint(
-                x: world.minX + offset.x,
-                y: world.minY + offset.y
-            ))
+            let origin = camera.layerPoint(forWorldPoint: world.origin)
             layer.frame = CGRect(
                 x: origin.x,
                 y: origin.y,
@@ -100,13 +129,8 @@ extension TileLayerStack {
     }
 
     /// 当前层级的每一格都有自己的图（或已确认缺片）之后，背景层就没必要留着了。
-    func dropBackdropIfSettled(needed: Set<SlippyTile>) {
+    func dropBackdrop() {
         guard !backdropLayers.isEmpty else { return }
-        let settled = needed.allSatisfy { tile in
-            layerImageSource[tile] == tile || (missingTiles[tile].map { $0 > Date() } ?? false)
-        }
-        guard settled else { return }
-
         let retired = backdropLayers
         backdropLayers.removeAll()
         // 「减少动态效果」时直接摘掉，不做淡出。
@@ -137,25 +161,16 @@ extension TileLayerStack {
     ///
     /// 这是「缩放不闪」的关键：换层级时新图还没到，但父层级的图往往已经在内存缓存里，
     /// 直接按比例铺上去，画面就是连续的；等自己那张图到了再无缝替换。
-    func applyFallbackImages(needed: Set<SlippyTile>, provider: TileProvider) {
-        let waiting = needed.filter {
-            layerImageSource[$0] == nil
-                && fallbackTasks[$0] == nil
-                && !unresolvedTiles.contains($0)
-        }
-        guard !waiting.isEmpty, fallbackTasks.count < Self.maximumFallbackLookups else { return }
-
-        let center = cameraCenter
+    private func applyFallbackImages(in candidates: [SlippyTile], provider: TileProvider) {
         let currentGeneration = generation
-        let budget = max(0, Self.maximumFallbackLookups - fallbackTasks.count)
-        let ordered = waiting.sorted {
-            distanceSquared($0, center: center) < distanceSquared($1, center: center)
-        }
-
-        for tile in ordered.prefix(budget) {
+        let minimumZoom = dataZoomRange.lowerBound
+        for tile in candidates {
+            guard fallbackTasks.count < Self.maximumFallbackLookups else { break }
+            guard layerImageSource[tile] == nil, fallbackTasks[tile] == nil,
+                  !unresolvedTiles.contains(tile) else { continue }
             Self.tileRequestCount += 1
             fallbackTasks[tile] = Task { @MainActor [weak self] in
-                let ancestor = await Self.firstAvailableAncestor(of: tile, provider: provider)
+                let ancestor = await Self.firstAvailableAncestor(of: tile, minimumZoom: minimumZoom, provider: provider)
                 guard let self, !Task.isCancelled, self.generation == currentGeneration else { return }
                 self.fallbackTasks[tile] = nil
                 guard let found = ancestor else {
@@ -167,8 +182,7 @@ extension TileLayerStack {
                     return
                 }
                 // 自己的图已经到了就不用兜底了。
-                guard self.layerImageSource[tile] != tile,
-                      self.layerImageSource[tile] == nil,
+                guard self.layerImageSource[tile] == nil,
                       let layer = self.tileLayers[tile] else { return }
                 self.install(found.image, in: layer, source: found.tile, for: tile, animated: true)
                 self.scheduleRefill()
@@ -179,11 +193,12 @@ extension TileLayerStack {
     /// 从父层级往上找第一张已经能取到的瓦片。
     static func firstAvailableAncestor(
         of tile: SlippyTile,
+        minimumZoom: Int,
         provider: TileProvider
     ) async -> (tile: SlippyTile, image: CGImage)? {
         var level = tile.zoom - 1
         var tries = 0
-        while level >= 0, tries < maximumFallbackLevels {
+        while level >= max(0, minimumZoom), tries < maximumFallbackLevels {
             guard !Task.isCancelled else { return nil }
             let shift = tile.zoom - level
             let ancestor = SlippyTile(zoom: level, x: tile.x >> shift, y: tile.y >> shift)

@@ -2,19 +2,19 @@
 
 面向 Apple Silicon 的原生 macOS 正射影像查看器与量测工具。直接打开 WebODM / ODM 影像、瓦片目录、ZIP 瓦片包和栅格 MBTiles，在本机浏览、叠加、测量、分析并导出结果。
 
-**当前版本：1.18.0** · **macOS 14+ / ARM64** · [下载最新版本](https://github.com/Thregren/euclid/releases/latest) · [MIT 许可证](LICENSE)
+**当前版本 1.18.1** · **macOS 14+ / ARM64** · [下载最新版本](https://github.com/Thregren/euclid/releases/latest) · [MIT 许可证](LICENSE)
 
-本版本整合 ARM64 架构、共享移动端模块、Metal 分析与数据工具，并修复文件解析、并发加载、测量归属、工作区恢复和凭据保存等 18 类问题。既有窗口、面板、工具条和样式保持不变。
+1.18.1 优化了平移和连续缩放时的瓦片加载，修复了 GCJ-02、BD-09 底图与网格对齐及测量缓存并发访问问题。macOS 各标签页独立管理图层、视野和测量草稿。源码包含 iPhone 与 iPad 共用的 Xcode 工程。
 
 ## 下载与安装
 
-从 [v1.18.0 Release](https://github.com/Thregren/euclid/releases/tag/v1.18.0) 选择：
+可在 [v1.18.1 Release](https://github.com/Thregren/euclid/releases/tag/v1.18.1) 下载以下文件。
 
 | 文件 | 内容 |
 | --- | --- |
-| `Euclid-1.18.0-macos-arm64.zip` | 「尺规.app」，内含 `tiletools` 命令行工具 |
-| `tiletools-1.18.0-macos-arm64.zip` | 独立 ARM64 命令行工具及许可证 |
-| `Euclid-1.18.0-source.zip` | 对应发布提交的源码 |
+| `Euclid-1.18.1-macos-arm64.zip` | 「尺规.app」，内含 `tiletools` 命令行工具 |
+| `tiletools-1.18.1-macos-arm64.zip` | 独立 ARM64 命令行工具及许可证 |
+| `Euclid-1.18.1-source.zip` | 对应发布提交的源码，含 `EuclidMobile.xcodeproj` |
 | `SHA256SUMS.txt` | 下载文件的 SHA-256 校验值 |
 
 解压后将「尺规.app」放入「应用程序」。仅支持 Apple Silicon，源码也不再提供 Intel / x86_64 或通用二进制构建。
@@ -172,11 +172,14 @@ DIST=/tmp/euclid-dist ./Scripts/build-app.sh
 
 ```bash
 ./Scripts/run-checks.sh
-./Scripts/run-checks.sh /path/to/orthophoto.tif
+./Scripts/run-checks.sh Fixtures/TIFF/geo_utm50_deflate.tif
+./Scripts/run-benchmarks.sh --render
 ./Scripts/run-benchmarks.sh --metal
 ./Scripts/run-benchmarks.sh --zip /path/to/2025.zip
 ./Scripts/check-platforms.sh
 ```
+
+`--render` 使用固定的 1280 × 800 视口和内存图片，分别测量 1,040 片可见瓦片的补图同步、平移、缓存写入与命中。比较两个版本时请使用同一台设备和 Release 配置，并核对可见瓦片数的校验值。结果不包含网络、文件解码或屏幕合成耗时。
 
 持久化和真实 AppModel 的独立回归使用已编译的 Debug 产品目录：
 
@@ -189,7 +192,7 @@ PRODUCTS="$(swift build -c debug --triple arm64-apple-macosx14.0 --show-bin-path
 
 AppKit 模型回归需要可访问系统 GUI 服务的环境。测试使用临时应用、独立 UserDefaults 与临时测量存档，不写用户的 Euclid 偏好或在线凭据。
 
-1.18.0 验收：**903 项核心与渲染检查、38 项持久化服务检查、31 项真实模型检查全部通过**；macOS ARM64 全产品 Debug、应用与 CLI Release 构建，以及共享模块三套 SDK 编译通过。14 个冻结界面文件的内容哈希一致。完整日志见 [validation-20261015](docs/validation-20261015/)。
+1.18.1 通过了 **957 项核心与渲染检查、42 项持久化服务检查和 72 项应用模型检查**。核心检查包含上面的 GeoTIFF 样例。性能基准与验证范围见[渲染与缓存复查](docs/11-渲染与缓存复查.md)。
 
 ## 架构与 iOS / iPadOS 进度
 
@@ -225,9 +228,10 @@ AppKit 模型回归需要可访问系统 GUI 服务的环境。测试使用临�
 - [大型 ZIP 性能与界面恢复](docs/07-大型ZIP性能与工作区.md)
 - [稳定性、数据工具与 Metal](docs/08-稳定性、数据工具与Metal.md)
 - [18 类体检问题修复与验证](docs/10-体检修复与验证-2026-10-15.md)
+- [渲染与缓存复查](docs/11-渲染与缓存复查.md)
 - [历史 GitHub Releases](https://github.com/Thregren/euclid/releases)
 
-历史阶段文档中的版本与测试数量对应当时快照；当前发布状态、凭据保存方式和验证结果以本 README、1.18.0 发布说明及最新修复记录为准。
+历史文档中的版本与测试数量对应当时快照。当前发布状态与验证结果见本 README 和[最新发布说明](https://github.com/Thregren/euclid/releases/latest)。
 
 ## 许可证
 

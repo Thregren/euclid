@@ -31,7 +31,9 @@ private struct Arguments {
     var bounds: GeoBounds? {
         get throws {
             guard let value = options["--bounds"] else { return nil }
-            let numbers = value.split(separator: ",").compactMap { Double($0) }
+            let fields = value.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count == 4 else { throw ToolError.invalid("--bounds") }
+            let numbers = fields.compactMap { Double($0) }
             guard numbers.count == 4, numbers.allSatisfy(\.isFinite), numbers[0] >= -180, numbers[2] <= 180,
                   numbers[1] >= -90, numbers[3] <= 90, numbers[0] < numbers[2], numbers[1] < numbers[3] else { throw ToolError.invalid("--bounds") }
             return GeoBounds(west: numbers[0], south: numbers[1], east: numbers[2], north: numbers[3])
@@ -40,9 +42,10 @@ private struct Arguments {
     var zooms: ClosedRange<Int>? {
         get throws {
             guard let value = options["--zooms"] else { return nil }
-            let numbers = value.split(separator: ":").compactMap { Int($0) }
-            guard numbers.count == 2, numbers[0] >= 0, numbers[1] <= 30, numbers[0] <= numbers[1] else { throw ToolError.invalid("--zooms") }
-            return numbers[0]...numbers[1]
+            let fields = value.split(separator: ":", omittingEmptySubsequences: false)
+            guard fields.count == 2, let lower = Int(fields[0]), let upper = Int(fields[1]),
+                  lower >= 0, upper <= 30, lower <= upper else { throw ToolError.invalid("--zooms") }
+            return lower...upper
         }
     }
 }
@@ -64,7 +67,7 @@ private func printJSON<T: Encodable>(_ value: T) throws {
     FileHandle.standardOutput.write(try encoder.encode(value)); FileHandle.standardOutput.write(Data("\n".utf8))
 }
 private func run(_ args: Arguments) async throws -> Bool {
-    if args.command == "help" || args.options["--help"] != nil { print(usage); return true }
+    if args.command == "help" || args.command == "--help" || args.options["--help"] != nil { print(usage); return true }
     guard let input = args.paths.first else { throw ToolError.usage }
     let url = URL(fileURLWithPath: input)
     switch args.command {
@@ -82,7 +85,9 @@ private func run(_ args: Arguments) async throws -> Bool {
         return true
     case "check":
         guard args.paths.count == 1 else { throw ToolError.usage }
-        if url.pathExtension.lowercased() == "zip", args.options["--bounds"] == nil {
+        let bounds = try args.bounds
+        let zooms = try args.zooms
+        if url.pathExtension.lowercased() == "zip", bounds == nil, zooms == nil {
             let checkpoint = args.options["--checkpoint"].map { URL(fileURLWithPath: $0) }
             let records = try args.options["--max-records"].map { _ in try args.integer("--max-records", default: 128) }
             let count = try args.integer("--samples", default: 128, maximum: 100_000)
@@ -92,11 +97,12 @@ private func run(_ args: Arguments) async throws -> Bool {
             }
             try printJSON(report); return report.failureCount == 0
         }
-        guard args.options["--full"] == nil, args.options["--checkpoint"] == nil else {
-            throw ToolError.invalid("--full / --checkpoint require a ZIP archive")
+        guard args.options["--full"] == nil, args.options["--checkpoint"] == nil,
+              args.options["--max-records"] == nil else {
+            throw ToolError.invalid("--full / --checkpoint / --max-records require a ZIP audit")
         }
         let dataset = try TileDataTools.dataset(at: url)
-        let report = try await TileDataTools.checkCoverage(dataset: dataset, bounds: args.bounds, zoomRange: args.zooms,
+        let report = try await TileDataTools.checkCoverage(dataset: dataset, bounds: bounds, zoomRange: zooms,
                                                          samples: args.integer("--samples", default: 128, maximum: 100_000))
         try printJSON(report); return report["unreadable"] == 0 && report["missing"] == 0
     case "extract":

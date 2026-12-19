@@ -77,6 +77,8 @@ enum AppModelRegression {
         try await restoredSessionMeasurements(first, second)
         try await restoredTabDraft(first, second)
         try await sameSourceTabs(first, second)
+        try tabSwipePositions()
+        try onlineLayerDatum()
         try await workspaceRoundTrip(at: root)
         try await loadCompletesAfterSwitch(first, second)
         try loadingCancellation()
@@ -220,6 +222,46 @@ enum AppModelRegression {
         try check(model.measurements === firstTab.measurements && model.measurements.workspaceDraft == draft,
                   "switching tabs replaced the original measurement store")
         try check(await model.measurementPersistence.flush() == nil, "shared measurement archive did not flush")
+    }
+
+    private static func onlineLayerDatum() throws {
+        let model = AppModel()
+        let canvas = TileCanvasNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        let template = TileSourceTemplate(id: "local-test", name: "datum", urlTemplate: "https://test.invalid/{z}/{x}/{y}")
+        var layer = model.makeLayer(basemap: OnlineBasemap(template: template, key: "", datum: .gcj02))
+        layer.isVisible = false
+        try check(layer.datum == .gcj02, "basemap datum was lost during layer creation")
+        canvas.setLayers([layer], focus: nil)
+        try check(canvas.stacks[layer.id]?.datum == .gcj02, "canvas missed the layer datum")
+        layer.datum = .bd09
+        canvas.setLayers([layer], focus: nil)
+        try check(canvas.stacks[layer.id]?.datum == .bd09, "an existing stack did not update its datum")
+        canvas.setLayers([], focus: nil)
+    }
+
+    private static func tabSwipePositions() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Fixtures/TIFF/geo_utm50_deflate.tif")
+        let raster = try RasterLoader.load(url: fixture)
+        let model = AppModel()
+        let canvas = TileCanvasNSView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        model.canvas.attach(canvas)
+        var tabs: [(id: UUID, pivot: String, fraction: CGFloat)] = []
+        for fraction: CGFloat in [0.25, 0.75] {
+            if !tabs.isEmpty { model.addWorkspaceTab() }
+            let layer = model.makeLayer(raster: raster)
+            model.addLayer(layer)
+            model.duplicateLayer(layer.id)
+            model.toggleSwipeCompare(layerID: layer.id)
+            try check(canvas.swipeFraction == 0.5, "a new tab inherited the previous tab's swipe position")
+            canvas.setSwipeFraction(fraction)
+            tabs.append((model.activeWorkspaceTabID, layer.id, fraction))
+        }
+        for tab in tabs {
+            model.activateWorkspaceTab(tab.id)
+            try check(canvas.swipePivotLayerID == tab.pivot && canvas.swipeFraction == tab.fraction,
+                      "switching tabs lost the swipe comparison position")
+        }
     }
 
     private static func workspaceRoundTrip(at root: URL) async throws {
